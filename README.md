@@ -21,6 +21,8 @@ PiVPN is a set of shell scripts developed to easily turn your Raspberry Pi (TM) 
 * [WireGuard](https://www.wireguard.com/)
 * [OpenVPN](https://openvpn.net)
 
+It also includes an optional **XRay / VLESS client mode** (`VPN=xray`) for importing VLESS subscriptions and routing local or hotspot traffic through an upstream VLESS server.
+
 This script's primary mission in life is to allow a user to have as cost-effective as possible VPN at home without being a technical wizard, hence the design of PiVPN to work on a Raspberry Pi ($35) with a one-command installer followed by easy management of the VPN with the 'pivpn' command.  
 
 That being said...
@@ -84,6 +86,164 @@ The unattended setup config also supports a custom giturl and branch.
 pivpnGitUrl="https://github.com/userthatforked/pivpn.git"
 pivpnGitBranch="myfeaturebranch"
 ```
+
+----
+## XRay / VLESS client mode
+
+When installing PiVPN interactively, choose **XRay** in the VPN selection dialog. In unattended mode use `VPN=xray` (see `examples/unattended_xray_example.conf`).
+
+The installer:
+* downloads the official XRay-core release for your architecture to `/usr/local/bin/xray` (use `--xray-bundle <zipfile>` for offline installs),
+* installs `/usr/local/etc/xray/config.json` and a systemd service `xray.service` (OpenRC service on Alpine),
+* stores its settings in `/etc/pivpn/xray/setupVars.conf` and imported nodes in `/etc/pivpn/xray/nodes.json`,
+* installs the `pivpn vless` commands (or `pivpn xray`).
+
+Default settings:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `xrayPORT` | `10808` | Local SOCKS5 proxy port |
+| `xrayHTTPPORT` | `10809` | Local HTTP proxy port |
+| `xrayTPROXYPORT` | `12345` | Local TCP redirect/transparent proxy port |
+| `xrayLISTEN` | `127.0.0.1` | Listen address for the local proxy inbounds |
+| `xrayDNS` | `1.1.1.1 1.0.0.1` | DNS servers used by the generated XRay config |
+| `xraySUBSCRIPTION` | empty | Optional subscription URL (or `vless://` link) imported during unattended installation |
+
+### Managing VLESS nodes
+
+```shell
+# Import a subscription (base64 or plain vless:// links) or a single link
+sudo pivpn vless add --subscription https://example.com/subscription
+sudo pivpn vless add --link 'vless://UUID@host:443?...'
+sudo pivpn vless add                       # interactive prompts
+
+sudo pivpn vless list                      # list imported nodes
+sudo pivpn vless clients                   # service and active-node status
+sudo pivpn vless enable <index|tag|name>   # enable and activate a node
+sudo pivpn vless off <index|tag|name>      # disable a node
+sudo pivpn vless on <index|tag|name>       # enable and activate a node
+sudo pivpn vless remove [-y] <node...>     # remove nodes
+sudo pivpn vless debug                     # diagnostics (UUIDs/subscription redacted)
+sudo pivpn vless backup                    # backup /etc/pivpn/xray and /usr/local/etc/xray
+sudo pivpn vless uninstall
+```
+
+The first imported node is activated automatically. If no node is active, XRay routes
+proxy traffic to a `block` outbound. Config changes are validated with
+`xray -test -config` and rolled back automatically if invalid.
+
+Current XRay-core releases no longer support the legacy `http`/`h2` and `quic`
+transports, or KCP links using `headerType`/`seed`. The importer warns about and skips
+such links while still importing the remaining valid links from the subscription.
+
+Verify the local proxy:
+
+```shell
+curl --socks5-hostname 127.0.0.1:10808 https://ifconfig.me
+curl -x http://127.0.0.1:10809 https://ifconfig.me
+```
+
+### Using the Pi 4 as a VPN hotspot (Ubuntu Server)
+
+XRay is a client/proxy, while `hostapd` and `dnsmasq` provide the WiFi access point.
+This part is configured manually: PiVPN installs and manages XRay, but does not
+automatically reconfigure Netplan, hostapd or dnsmasq.
+
+On Ubuntu Server, stop NetworkManager from managing `wlan0` (if it is installed),
+assign a static address with Netplan and install the hotspot packages:
+
+```shell
+# Only if NetworkManager is installed:
+printf '[keyfile]\nunmanaged-devices=interface-name:wlan0\n' \
+  | sudo tee /etc/NetworkManager/conf.d/99-pivpn-hotspot.conf
+sudo systemctl reload NetworkManager 2>/dev/null || true
+
+sudo apt-get install -y hostapd dnsmasq
+```
+
+Example `/etc/netplan/60-wlan-hotspot.yaml`:
+
+```yaml
+network:
+  version: 2
+  wifis:
+    wlan0:
+      dhcp4: no
+      addresses: [192.168.10.1/24]
+```
+
+Apply it with `sudo netplan apply`. `hostapd` manages the WiFi link itself.
+
+`/etc/hostapd/hostapd.conf`:
+
+```ini
+interface=wlan0
+driver=nl80211
+ssid=PiVPN-VLESS
+hw_mode=g
+channel=6
+wpa=2
+wpa_passphrase=change-this-password
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+```
+
+`/etc/dnsmasq.d/pivpn-hotspot.conf`:
+
+```ini
+interface=wlan0
+bind-interfaces
+dhcp-range=192.168.10.10,192.168.10.50,255.255.255.0,24h
+dhcp-option=3,192.168.10.1
+dhcp-option=6,192.168.10.1
+```
+
+Point the hostapd service at that config and enable both services:
+
+```shell
+sudo sed -i 's|^#*DAEMON_CONF=.*|DAEMON_CONF="/etc/hostapd/hostapd.conf"|' \
+  /etc/default/hostapd
+sudo systemctl unmask hostapd 2>/dev/null || true
+sudo systemctl enable --now hostapd dnsmasq
+```
+
+Make XRay reachable on the hotspot interface by setting `xrayLISTEN=0.0.0.0`
+(or `xrayLISTEN=192.168.10.1`) in `/etc/pivpn/xray/setupVars.conf`, then
+regenerate the XRay config and restart the service:
+
+```shell
+sudo sed -i 's/^xrayLISTEN=.*/xrayLISTEN=0.0.0.0/' \
+  /etc/pivpn/xray/setupVars.conf
+sudo python3 /usr/local/lib/pivpn/xray_config.py regenerate
+sudo systemctl restart xray
+```
+
+Clients on the hotspot can either use the Pi as a SOCKS5/HTTP proxy
+(`192.168.10.1:10808` / `192.168.10.1:10809`), or you can redirect TCP traffic
+transparently through XRay's `transparent-in` inbound:
+
+```shell
+sudo iptables -t nat -A PREROUTING -i wlan0 -p tcp -j REDIRECT --to-ports 12345
+sudo iptables -t nat -A POSTROUTING -s 192.168.10.0/24 -o eth0 -j MASQUERADE
+```
+
+Replace `eth0` with the Pi's upstream internet interface. If a firewall is active,
+allow DHCP/DNS and the proxy/redirect port on `wlan0` only (for example
+`sudo ufw allow in on wlan0 to any port 67 proto udp`,
+`sudo ufw allow in on wlan0 to any port 53`,
+`sudo ufw allow in on wlan0 to any port 12345 proto tcp`).
+
+Notes:
+* `xrayLISTEN=0.0.0.0` exposes an unauthenticated proxy on all interfaces; use a firewall
+  to allow the proxy/redirect port only from the hotspot or LAN interface. The default
+  `127.0.0.1` is safe for local-only use.
+* The transparent inbound handles TCP only. For apps that rely on UDP or need DNS through
+  the tunnel, configure the client with the SOCKS5 proxy and remote DNS resolution
+  (for example `socks5h://192.168.10.1:10808`). DNS queries sent to dnsmasq are not
+  automatically tunnelled unless clients use the SOCKS5 proxy with remote DNS.
+* Persist iptables rules (`iptables-persistent` / `netfilter-persistent save`) if they
+  are not managed by another firewall.
+
 ----
 ## Feedback & Support
 

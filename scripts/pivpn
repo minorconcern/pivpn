@@ -24,6 +24,7 @@ showHelp() {
   echo ":::"
   echo "::: Usage: pivpn wg  <command> [option]"
   echo "::: Usage: pivpn ovpn <command> [option]"
+  echo "::: Usage: pivpn vless <command> [option]"
   echo ":::"
   echo ":::  -h,  help             Show this help dialog"
   echo ":::  -u,  uninstall        Uninstall pivpn from your system!"
@@ -57,6 +58,9 @@ case "${1}" in
     ;;
   ovpn)
     "${scriptDir}/openvpn/pivpn.sh" "${@:2}"
+    ;;
+  vless | xray)
+    "${scriptDir}/xray/pivpn.sh" "${@:2}"
     ;;
   "-h" | "help")
     showHelp

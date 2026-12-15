@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+
+description="XRay VLESS client"
+export XRAY_LOCATION_ASSET="/usr/local/share/xray"
+command="/usr/local/bin/xray"
+command_args="run -config /usr/local/etc/xray/config.json"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+
+depend() {
+  need localmount
+  need net
+  after firewall
+}

@@ -59,6 +59,9 @@ removeAll() {
     elif [[ "${VPN}" == "openvpn" ]]; then
       rc-service openvpn stop
       rc-update del openvpn default &> /dev/null
+    elif [[ "${VPN}" == "xray" ]]; then
+      rc-service xray stop
+      rc-update del xray default &> /dev/null
     fi
   else
     if [[ "${VPN}" == "wireguard" ]]; then
@@ -67,13 +70,16 @@ removeAll() {
     elif [[ "${VPN}" == "openvpn" ]]; then
       systemctl stop openvpn
       systemctl disable openvpn &> /dev/null
+    elif [[ "${VPN}" == "xray" ]]; then
+      systemctl stop xray
+      systemctl disable xray &> /dev/null
     fi
   fi
 
   # Removing firewall rules.
   echo "::: Removing firewall rules..."
 
-  if [[ "${USING_UFW}" -eq 1 ]]; then
+  if [[ "${VPN}" != "xray" ]] && [[ "${USING_UFW}" -eq 1 ]]; then
     ### Ignoring SC2154, value sourced from setupVars file
     # shellcheck disable=SC2154
     ufw delete allow "${pivpnPORT}/${pivpnPROTO}" > /dev/null
@@ -103,7 +109,7 @@ removeAll() {
       --comment "${VPN}-nat-rule"
 
     ufw reload &> /dev/null
-  elif [[ "${USING_UFW}" -eq 0 ]]; then
+  elif [[ "${VPN}" != "xray" ]] && [[ "${USING_UFW}" -eq 0 ]]; then
     if [[ "${INPUT_CHAIN_EDITED}" -eq 1 ]]; then
       iptables \
         -D INPUT \
@@ -278,6 +284,20 @@ removeAll() {
     rm -rf /etc/openvpn/easy-rsa
     rm -rf /etc/openvpn/ccd
     rm -rf "${install_home}/ovpns"
+  elif [[ "${VPN}" == "xray" ]]; then
+    rm -f /usr/local/bin/xray
+    rm -rf /usr/local/etc/xray
+    rm -rf /usr/local/share/xray
+    rm -rf /var/log/xray
+    rm -f /usr/local/lib/pivpn/xray_config.py
+    rmdir /usr/local/lib/pivpn 2> /dev/null || true
+    rm -f /etc/systemd/system/xray.service
+    rm -f /etc/init.d/xray
+    rm -rf /etc/pivpn/xray
+
+    if command -v systemctl > /dev/null; then
+      systemctl daemon-reload &> /dev/null || true
+    fi
   fi
 
   if [[ "${vpnStillExists}" -eq 0 ]]; then
@@ -292,30 +312,41 @@ removeAll() {
     unlink "${pivpnScriptDir}"
     unlink /usr/local/bin/pivpn
   else
-    if [[ "${VPN}" == 'wireguard' ]]; then
-      othervpn='openvpn'
-    else
-      othervpn='wireguard'
-    fi
+    local -a remainingVPNs=()
+    local candidate
+
+    for candidate in wireguard openvpn xray; do
+      if [[ "${candidate}" != "${VPN}" ]] \
+        && [[ -r "${setupConfigDir}/${candidate}/${setupVarsFile}" ]]; then
+        remainingVPNs+=("${candidate}")
+      fi
+    done
 
     echo ":::"
-    echo "::: Other VPN ${othervpn} still present, so not"
+    echo "::: Other VPN(s) (${remainingVPNs[*]}) still present, so not"
     echo "::: removing pivpn system files"
     rm -f "${setupConfigDir}/${VPN}/${setupVarsFile}"
 
-    # Restore single pivpn script and bash completion for the remaining VPN
-    ${SUDO} unlink /usr/local/bin/pivpn
+    if [[ "${#remainingVPNs[@]}" -eq 1 ]]; then
+      othervpn="${remainingVPNs[0]}"
 
-    ${SUDO} ln \
-      -sT "${pivpnFilesDir}/scripts/${othervpn}/pivpn.sh" \
-      /usr/local/bin/pivpn
+      # Restore single pivpn script and bash completion for the remaining VPN
+      rm -f /usr/local/bin/pivpn
+      ln -sfT "${pivpnFilesDir}/scripts/${othervpn}/pivpn.sh" /usr/local/bin/pivpn
 
-    ${SUDO} ln \
-      -sT "${pivpnFilesDir}/scripts/${othervpn}/bash-completion" \
-      /etc/bash_completion.d/pivpn
+      rm -f /etc/bash_completion.d/pivpn
+      ln -sfT \
+        "${pivpnFilesDir}/scripts/${othervpn}/bash-completion" \
+        /etc/bash_completion.d/pivpn
 
-    # shellcheck disable=SC1091
-    . /etc/bash_completion.d/pivpn
+      # shellcheck disable=SC1091
+      . /etc/bash_completion.d/pivpn
+    else
+      # Multiple VPNs remain, keep the common dispatcher without completion
+      rm -f /etc/bash_completion.d/pivpn
+      rm -f /usr/local/bin/pivpn
+      ln -sfT "${pivpnFilesDir}/scripts/pivpn" /usr/local/bin/pivpn
+    fi
   fi
 
   echo ":::"
@@ -346,46 +377,80 @@ if [[ "${PLAT}" == 'Alpine' ]]; then
   PKG_REMOVE="${PKG_MANAGER} --no-cache --purge del -r"
 fi
 
-if [[ -r "${setupConfigDir}/wireguard/${setupVarsFile}" ]] \
-  && [[ -r "${setupConfigDir}/openvpn/${setupVarsFile}" ]]; then
-  vpnStillExists=1
-
-  # Two protocols have been installed, check if the script has passed
-  # an argument, otherwise ask the user which one he wants to remove
-  if [[ "$#" -ge 1 ]]; then
-    VPN="${1}"
-    echo "::: Uninstalling VPN: ${VPN}"
-  else
-    chooseVPNCmd=(whiptail
-      --backtitle "Setup PiVPN"
-      --title "Uninstall"
-      --separate-output
-      --radiolist "Both OpenVPN and WireGuard are installed, \
-choose a VPN to uninstall (press space to select):"
-      "${r}" "${c}" 2)
-    VPNChooseOptions=(WireGuard "" on
-      OpenVPN "" off)
-
-    if VPN="$("${chooseVPNCmd[@]}" "${VPNChooseOptions[@]}" 2>&1 \
-      > /dev/tty)"; then
-      echo "::: Uninstalling VPN: ${VPN}"
-      VPN="${VPN,,}"
-    else
-      err "::: Cancel selected, exiting...."
-      exit 1
-    fi
+installedVPNs=()
+for candidate in wireguard openvpn xray; do
+  if [[ -r "${setupConfigDir}/${candidate}/${setupVarsFile}" ]]; then
+    installedVPNs+=("${candidate}")
   fi
+done
 
-  setupVars="${setupConfigDir}/${VPN}/${setupVarsFile}"
-else
-  vpnStillExists=0
-
-  if [[ -r "${setupConfigDir}/wireguard/${setupVarsFile}" ]]; then
-    setupVars="${setupConfigDir}/wireguard/${setupVarsFile}"
-  elif [[ -r "${setupConfigDir}/openvpn/${setupVarsFile}" ]]; then
-    setupVars="${setupConfigDir}/openvpn/${setupVarsFile}"
-  fi
+if [[ "${#installedVPNs[@]}" -eq 0 ]]; then
+  err "::: Missing setup vars file!"
+  exit 1
 fi
+
+vpnStillExists=0
+
+if [[ "$#" -ge 1 ]]; then
+  VPN="${1,,}"
+  if [[ " ${installedVPNs[*]} " != *" ${VPN} "* ]]; then
+    err "::: VPN ${1} is not installed"
+    exit 1
+  fi
+  echo "::: Uninstalling VPN: ${VPN}"
+
+  if [[ "${#installedVPNs[@]}" -gt 1 ]]; then
+    vpnStillExists=1
+  fi
+elif [[ "${#installedVPNs[@]}" -gt 1 ]]; then
+  vpnStillExists=1
+  VPNChooseOptions=()
+  firstInstalledVPN=1
+
+  for candidate in "${installedVPNs[@]}"; do
+    case "${candidate}" in
+      wireguard)
+        vpnLabel="WireGuard"
+        ;;
+      openvpn)
+        vpnLabel="OpenVPN"
+        ;;
+      xray)
+        vpnLabel="XRay"
+        ;;
+    esac
+
+    if [[ "${firstInstalledVPN}" -eq 1 ]]; then
+      vpnState="on"
+      firstInstalledVPN=0
+    else
+      vpnState="off"
+    fi
+
+    VPNChooseOptions+=("${vpnLabel}" "" "${vpnState}")
+  done
+
+  chooseVPNCmd=(whiptail
+    --backtitle "Setup PiVPN"
+    --title "Uninstall"
+    --separate-output
+    --radiolist "Multiple VPNs are installed, \
+choose a VPN to uninstall (press space to select):"
+    "${r}" "${c}" "${#installedVPNs[@]}")
+
+  if VPN="$("${chooseVPNCmd[@]}" "${VPNChooseOptions[@]}" 2>&1 \
+    > /dev/tty)"; then
+    echo "::: Uninstalling VPN: ${VPN}"
+    VPN="${VPN,,}"
+  else
+    err "::: Cancel selected, exiting...."
+    exit 1
+  fi
+else
+  VPN="${installedVPNs[0]}"
+fi
+
+setupVars="${setupConfigDir}/${VPN}/${setupVarsFile}"
 
 if [[ ! -f "${setupVars}" ]]; then
   err "::: Missing setup vars file!"

@@ -21,6 +21,10 @@ tempsetupVarsFile=""
 pivpnFilesDir="/usr/local/src/pivpn"
 pivpnScriptDir="/opt/pivpn"
 GITBIN="/usr/bin/git"
+xrayBinPath="/usr/local/bin/xray"
+xrayConfigDir="/usr/local/etc/xray"
+xrayHelperPath="/usr/local/lib/pivpn/xray_config.py"
+xrayBundle=""
 
 piholeVersions="/etc/pihole/versions"
 dnsmasqConfig="/etc/dnsmasq.d/02-pivpn.conf"
@@ -185,6 +189,17 @@ main() {
 
   writeConfigFiles
   installScripts
+
+  if [[ "${VPN}" == 'xray' ]] \
+    && [[ -n "${xraySUBSCRIPTION:-}" ]]; then
+    echo "::: Importing VLESS subscription..."
+    if ! ${SUDO} "${pivpnScriptDir}/xray/makeXRAY.sh" \
+      --subscription "${xraySUBSCRIPTION}"; then
+      err "::: Unable to import the subscription automatically."
+      err "::: Run 'pivpn vless add --subscription <url>' later to retry."
+    fi
+  fi
+
   displayFinalMessage
   echo ":::"
 }
@@ -253,6 +268,9 @@ flagsCheck() {
       "--ignoreipv6leak")
         pivpnforceipv6route=0
         ;;
+      "--xray-bundle")
+        xrayBundle="${!j}"
+        ;;
     esac
   done
 }
@@ -283,6 +301,8 @@ checkExistingInstall() {
     setupVars="${setupConfigDir}/wireguard/${setupVarsFile}"
   elif [[ -r "${setupConfigDir}/openvpn/${setupVarsFile}" ]]; then
     setupVars="${setupConfigDir}/openvpn/${setupVarsFile}"
+  elif [[ -r "${setupConfigDir}/xray/${setupVarsFile}" ]]; then
+    setupVars="${setupConfigDir}/xray/${setupVarsFile}"
   fi
 
   if [[ -r "${setupVars}" ]]; then
@@ -614,6 +634,28 @@ preconfigurePackages() {
     DPKG_ARCH="$(apk --print-arch)"
   fi
 
+  XRAY_SUPPORT=0
+  XRAY_ASSET=""
+
+  case "${DPKG_ARCH}" in
+    amd64 | x86_64)
+      XRAY_ASSET="Xray-linux-64.zip"
+      ;;
+    arm64 | aarch64)
+      XRAY_ASSET="Xray-linux-arm64-v8a.zip"
+      ;;
+    armhf | armv7 | armv7l)
+      XRAY_ASSET="Xray-linux-arm32-v7a.zip"
+      ;;
+    i386 | i686 | x86)
+      XRAY_ASSET="Xray-linux-32.zip"
+      ;;
+  esac
+
+  if [[ -n "${XRAY_ASSET}" ]]; then
+    XRAY_SUPPORT=1
+  fi
+
   if [[ "${PKG_MANAGER}" == 'apt-get' ]]; then
     AVAILABLE_OPENVPN="$(apt-cache policy openvpn \
       | grep -m1 'Candidate: ' \
@@ -721,8 +763,9 @@ preconfigurePackages() {
   fi
 
   if [[ "${OPENVPN_SUPPORT}" -eq 0 ]] \
-    && [[ "${WIREGUARD_SUPPORT}" -eq 0 ]]; then
-    err "::: Neither OpenVPN nor WireGuard are available to install by PiVPN, exiting..."
+    && [[ "${WIREGUARD_SUPPORT}" -eq 0 ]] \
+    && [[ "${XRAY_SUPPORT}" -eq 0 ]]; then
+    err "::: None of OpenVPN, WireGuard or XRay are available to install by PiVPN, exiting..."
     exit 1
   fi
 
@@ -857,7 +900,7 @@ welcomeDialogs() {
   if [[ "${runUnattended}" == 'true' ]]; then
     echo "::: PiVPN Automated Installer"
     echo -n "::: This installer will transform your ${PLAT} host into an "
-    echo "OpenVPN or WireGuard server!"
+    echo "OpenVPN or WireGuard server or an XRay/VLESS client!"
     echo "::: Initiating network interface"
     return
   fi
@@ -867,7 +910,7 @@ welcomeDialogs() {
     --backtitle "Welcome" \
     --title "PiVPN Automated Installer" \
     --msgbox "This installer will transform your Raspberry Pi into an \
-OpenVPN or WireGuard server!" "${r}" "${c}"
+OpenVPN or WireGuard server, or configure an XRay/VLESS client!" "${r}" "${c}"
 
   # Explain the need for a static address
   whiptail \
@@ -1715,6 +1758,13 @@ installPiVPN() {
   elif [[ "${VPN}" == 'wireguard' ]]; then
     setWireguardDefaultVars
     installWireGuard
+  elif [[ "${VPN}" == 'xray' ]]; then
+    setXrayDefaultVars
+    writeXrayTempVarsFile
+    installXray
+    confXray
+    confNetwork
+    return
   fi
 
   askCustomPort
@@ -2017,6 +2067,93 @@ setWireguardDefaultVars() {
   CUSTOMIZE=0
 }
 
+setXrayDefaultVars() {
+  if [[ -z "${xrayPORT}" ]]; then
+    if [[ -n "${pivpnPORT}" ]]; then
+      xrayPORT="${pivpnPORT}"
+    else
+      echo "::: No XRay port specified, using the default port 10808"
+      xrayPORT=10808
+    fi
+  fi
+
+  if ! [[ "${xrayPORT}" =~ ^[0-9]+$ ]] \
+    || [[ "${xrayPORT}" -lt 1 ]] \
+    || [[ "${xrayPORT}" -gt 65535 ]]; then
+    err "::: ${xrayPORT} is not a valid xrayPORT, use a port within the range [1,65535] (inclusive)"
+    exit 1
+  fi
+
+  if [[ -z "${xrayHTTPPORT}" ]]; then
+    if [[ "${xrayPORT}" -lt 65535 ]]; then
+      xrayHTTPPORT="$((xrayPORT + 1))"
+    else
+      err "::: xrayPORT is 65535, set xrayHTTPPORT to a different port"
+      exit 1
+    fi
+  fi
+
+  if ! [[ "${xrayHTTPPORT}" =~ ^[0-9]+$ ]] \
+    || [[ "${xrayHTTPPORT}" -lt 1 ]] \
+    || [[ "${xrayHTTPPORT}" -gt 65535 ]]; then
+    err "::: ${xrayHTTPPORT} is not a valid xrayHTTPPORT, use a port within the range [1,65535] (inclusive)"
+    exit 1
+  fi
+
+  if [[ -z "${xrayTPROXYPORT}" ]]; then
+    xrayTPROXYPORT=12345
+  fi
+
+  if ! [[ "${xrayTPROXYPORT}" =~ ^[0-9]+$ ]] \
+    || [[ "${xrayTPROXYPORT}" -lt 1 ]] \
+    || [[ "${xrayTPROXYPORT}" -gt 65535 ]]; then
+    err "::: ${xrayTPROXYPORT} is not a valid xrayTPROXYPORT, use a port within the range [1,65535] (inclusive)"
+    exit 1
+  fi
+
+  if [[ "${xrayPORT}" == "${xrayHTTPPORT}" ]] \
+    || [[ "${xrayPORT}" == "${xrayTPROXYPORT}" ]] \
+    || [[ "${xrayHTTPPORT}" == "${xrayTPROXYPORT}" ]]; then
+    err "::: xrayPORT, xrayHTTPPORT and xrayTPROXYPORT must all be different"
+    exit 1
+  fi
+
+  if [[ -z "${xrayLISTEN}" ]]; then
+    xrayLISTEN="127.0.0.1"
+  fi
+
+  if ! validIP "${xrayLISTEN}" \
+    && [[ ! "${xrayLISTEN}" =~ ^[0-9a-fA-F:]+$ ]]; then
+    err "::: ${xrayLISTEN} is not a valid listen address, use an IP such as 127.0.0.1 or 0.0.0.0"
+    exit 1
+  fi
+
+  if [[ -z "${xrayDNS}" ]]; then
+    xrayDNS="1.1.1.1 1.0.0.1"
+  fi
+
+  if [[ -z "${xraySUBSCRIPTION}" ]]; then
+    xraySUBSCRIPTION=""
+  fi
+
+  if [[ -z "${xrayBundle}" ]]; then
+    xrayBundle=""
+  fi
+
+  CUSTOMIZE=0
+}
+
+writeXrayTempVarsFile() {
+  {
+    echo "xrayPORT=${xrayPORT}"
+    echo "xrayHTTPPORT=${xrayHTTPPORT}"
+    echo "xrayTPROXYPORT=${xrayTPROXYPORT}"
+    echo "xrayLISTEN=${xrayLISTEN}"
+    echo "xrayDNS=\"${xrayDNS}\""
+    echo "xraySUBSCRIPTION=\"${xraySUBSCRIPTION}\""
+  } >> "${tempsetupVarsFile}"
+}
+
 writeVPNTempVarsFile() {
   {
     echo "pivpnDEV=${pivpnDEV}"
@@ -2048,60 +2185,93 @@ writeWireguardTempVarsFile() {
 }
 
 askWhichVPN() {
+  local supportedVPNs=()
+  local firstVPN=""
+  local vpnOption vpnState
+  local -A VPNDescriptions=(
+    ["WireGuard"]="Modern, fast VPN with strong cryptography"
+    ["OpenVPN"]="Traditional, flexible VPN protocol"
+    ["XRay"]="VLESS/XRay client (outbound tunnel / hotspot)"
+  )
+
+  if [[ "${WIREGUARD_SUPPORT}" -eq 1 ]]; then
+    supportedVPNs+=(wireguard)
+  fi
+
+  if [[ "${OPENVPN_SUPPORT}" -eq 1 ]]; then
+    supportedVPNs+=(openvpn)
+  fi
+
+  if [[ "${XRAY_SUPPORT}" -eq 1 ]]; then
+    supportedVPNs+=(xray)
+  fi
+
   if [[ "${runUnattended}" == 'true' ]]; then
-    if [[ "${WIREGUARD_SUPPORT}" -eq 1 ]]; then
-      if [[ -z "${VPN}" ]]; then
-        echo ":: No VPN protocol specified, using WireGuard"
-        VPN="wireguard"
-      else
-        VPN="${VPN,,}"
-
-        if [[ "${VPN}" == "wireguard" ]]; then
-          echo "::: WireGuard will be installed"
-        elif [[ "${VPN}" == "openvpn" ]]; then
-          echo "::: OpenVPN will be installed"
-        else
-          err ":: ${VPN} is not a supported VPN protocol, please specify 'wireguard' or 'openvpn'"
-          exit 1
-        fi
-      fi
+    if [[ -z "${VPN}" ]]; then
+      VPN="${supportedVPNs[0]}"
+      echo ":: No VPN protocol specified, using ${VPN}"
     else
-      if [[ -z "${VPN}" ]]; then
-        echo ":: No VPN protocol specified, using OpenVPN"
-        VPN="openvpn"
-      else
-        VPN="${VPN,,}"
+      VPN="${VPN,,}"
 
-        if [[ "${VPN}" == "openvpn" ]]; then
-          echo "::: OpenVPN will be installed"
-        else
-          err ":: ${VPN} is not a supported VPN protocol on ${DPKG_ARCH} ${PLAT}, only 'openvpn' is"
-          exit 1
-        fi
+      if [[ " ${supportedVPNs[*]} " != *" ${VPN} "* ]]; then
+        err ":: ${VPN} is not a supported VPN protocol on ${DPKG_ARCH} ${PLAT}, please specify one of: ${supportedVPNs[*]}"
+        exit 1
       fi
+
+      case "${VPN}" in
+        wireguard)
+          echo "::: WireGuard will be installed"
+          ;;
+        openvpn)
+          echo "::: OpenVPN will be installed"
+          ;;
+        xray)
+          echo "::: XRay will be installed"
+          ;;
+      esac
     fi
   else
-    if [[ "${WIREGUARD_SUPPORT}" -eq 1 ]] \
-      && [[ "${OPENVPN_SUPPORT}" -eq 1 ]]; then
+    if [[ "${#supportedVPNs[@]}" -gt 1 ]]; then
+      VPNChooseOptions=()
+
+      for vpnOption in WireGuard OpenVPN XRay; do
+        if [[ " ${supportedVPNs[*]} " == *" ${vpnOption,,} "* ]]; then
+          if [[ -z "${firstVPN}" ]]; then
+            firstVPN="${vpnOption}"
+            vpnState="on"
+          else
+            vpnState="off"
+          fi
+
+          VPNChooseOptions+=(
+            "${vpnOption}"
+            "${VPNDescriptions[${vpnOption}]}"
+            "${vpnState}"
+          )
+        fi
+      done
+
       chooseVPNCmd=(whiptail
         --backtitle "Setup PiVPN"
         --title "Installation mode"
         --separate-output
-        --radiolist "WireGuard is a new kind of VPN that provides \
-near-instantaneous connection speed, high performance, and modern cryptography.
+        --radiolist "Choose a VPN mode (press space to select).
 
-It's the recommended choice especially if you use mobile devices where \
-WireGuard is easier on battery than OpenVPN.
+WireGuard is a modern VPN server protocol: near-instantaneous connection \
+speed, high performance, and easy on mobile batteries.
 
-OpenVPN is still available if you need the traditional, flexible, trusted \
-VPN protocol or if you need features like TCP and custom search domain.
+OpenVPN is the traditional, flexible VPN server protocol (TCP/UDP, custom \
+search domain).
 
-Choose a VPN (press space to select):" "${r}" "${c}" 2)
-      VPNChooseOptions=(WireGuard "" on
-        OpenVPN "" off)
+XRay installs an XRay client that imports VLESS subscriptions. It can be \
+used as a local proxy or to route hotspot traffic through VLESS.
+
+Choose a VPN (press space to select):"
+        "${r}" "${c}" "${#supportedVPNs[@]}")
+      # shellcheck disable=SC2206
+      chooseVPNCmd+=("${VPNChooseOptions[@]}")
 
       if VPN="$("${chooseVPNCmd[@]}" \
-        "${VPNChooseOptions[@]}" \
         2>&1 > /dev/tty)"; then
         echo "::: Using VPN: ${VPN}"
         VPN="${VPN,,}"
@@ -2109,14 +2279,19 @@ Choose a VPN (press space to select):" "${r}" "${c}" 2)
         err "::: Cancel selected, exiting...."
         exit 1
       fi
-    elif [[ "${OPENVPN_SUPPORT}" -eq 1 ]] \
-      && [[ "${WIREGUARD_SUPPORT}" -eq 0 ]]; then
-      echo "::: Using VPN: OpenVPN"
-      VPN="openvpn"
-    elif [[ "${OPENVPN_SUPPORT}" -eq 0 ]] \
-      && [[ "${WIREGUARD_SUPPORT}" -eq 1 ]]; then
-      echo "::: Using VPN: WireGuard"
-      VPN="wireguard"
+    else
+      VPN="${supportedVPNs[0]}"
+      case "${VPN}" in
+        wireguard)
+          echo "::: Using VPN: WireGuard"
+          ;;
+        openvpn)
+          echo "::: Using VPN: OpenVPN"
+          ;;
+        xray)
+          echo "::: Using VPN: XRay"
+          ;;
+      esac
     fi
   fi
 
@@ -2238,6 +2413,149 @@ installWireGuard() {
   fi
 
   installDependentPackages PIVPN_DEPS[@]
+}
+
+installXray() {
+  local PIVPN_DEPS down_dir extract_dir zip_url expected_sha actual_sha
+  local datafile
+
+  if [[ "${XRAY_SUPPORT}" -ne 1 ]]; then
+    err "::: XRay is not supported on this architecture (${DPKG_ARCH})"
+    exit 1
+  fi
+
+  echo "::: Installing XRay dependencies..."
+  PIVPN_DEPS=(python3 ca-certificates)
+  installDependentPackages PIVPN_DEPS[@]
+
+  ${SUDO} mkdir -p \
+    "${xrayConfigDir}" \
+    /var/log/xray \
+    /etc/pivpn/xray \
+    "$(dirname "${xrayHelperPath}")"
+  ${SUDO} install -m 0755 \
+    "${pivpnFilesDir}/files/usr/local/lib/pivpn/xray_config.py" \
+    "${xrayHelperPath}"
+
+  if ! down_dir="$(mktemp -d)"; then
+    err "::: Failed to create download directory for XRay!"
+    exit 1
+  fi
+
+  if [[ -n "${xrayBundle}" ]]; then
+    if [[ ! -f "${xrayBundle}" ]]; then
+      err "::: XRay bundle not found: ${xrayBundle}"
+      rm -rf "${down_dir}"
+      exit 1
+    fi
+    echo "::: Using local XRay bundle ${xrayBundle}"
+    cp "${xrayBundle}" "${down_dir}/xray.zip"
+  else
+    zip_url="https://github.com/XTLS/Xray-core/releases/latest/download/${XRAY_ASSET}"
+    echo "::: Downloading XRay (${XRAY_ASSET})..."
+    if ! curl \
+      -fsSL \
+      --retry 3 \
+      --retry-delay 1 \
+      --connect-timeout 15 \
+      -o "${down_dir}/xray.zip" \
+      "${zip_url}"; then
+      if [[ -x "${xrayBinPath}" ]]; then
+        echo "::: Warning: XRay download failed, reusing ${xrayBinPath}"
+        rm -f "${down_dir}/xray.zip"
+      else
+        err "::: Failed to download XRay from ${zip_url}"
+        err "::: Check your internet connection or pass --xray-bundle <zipfile>"
+        rm -rf "${down_dir}"
+        exit 1
+      fi
+    else
+      if curl \
+        -fsSL \
+        --connect-timeout 10 \
+        --max-time 30 \
+        -o "${down_dir}/xray.zip.dgst" \
+        "${zip_url}.dgst" 2> /dev/null \
+        && [[ -s "${down_dir}/xray.zip.dgst" ]]; then
+        expected_sha="$(grep -m1 '^SHA2-256=' "${down_dir}/xray.zip.dgst" \
+          | cut -d '=' -f 2 \
+          | tr -d '[:space:]')"
+        if [[ -n "${expected_sha}" ]]; then
+          actual_sha="$(sha256sum "${down_dir}/xray.zip" | awk '{print $1}')"
+          if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+            err "::: XRay checksum mismatch!"
+            err "::: expected ${expected_sha}, got ${actual_sha}"
+            rm -rf "${down_dir}"
+            exit 1
+          fi
+          echo "::: Checksum verified."
+        fi
+      else
+        echo "::: Warning: XRay checksum file unavailable, skipping verification."
+      fi
+    fi
+  fi
+
+  if [[ -f "${down_dir}/xray.zip" ]]; then
+    extract_dir="${down_dir}/extract"
+    if ! python3 -m zipfile -e "${down_dir}/xray.zip" "${extract_dir}"; then
+      err "::: Failed to extract XRay archive."
+      rm -rf "${down_dir}"
+      exit 1
+    fi
+
+    if [[ ! -f "${extract_dir}/xray" ]]; then
+      err "::: XRay binary not found in archive."
+      rm -rf "${down_dir}"
+      exit 1
+    fi
+
+    ${SUDO} install -m 0755 "${extract_dir}/xray" "${xrayBinPath}"
+    ${SUDO} mkdir -p /usr/local/share/xray
+
+    for datafile in geoip.dat geosite.dat; do
+      if [[ -f "${extract_dir}/${datafile}" ]]; then
+        ${SUDO} install -m 0644 \
+          "${extract_dir}/${datafile}" \
+          "/usr/local/share/xray/${datafile}"
+      fi
+    done
+  fi
+
+  rm -rf "${down_dir}"
+
+  echo "::: XRay version: $("${xrayBinPath}" version | head -n 1)"
+
+  if [[ "${PLAT}" == 'Alpine' ]]; then
+    ${SUDO} install -m 0755 \
+      "${pivpnFilesDir}/files/etc/init.d/xray" \
+      /etc/init.d/xray
+  else
+    ${SUDO} install -m 0644 \
+      "${pivpnFilesDir}/files/etc/systemd/system/xray.service" \
+      /etc/systemd/system/xray.service
+    ${SUDO} systemctl daemon-reload
+  fi
+}
+
+confXray() {
+  echo "::: Generating XRay configuration..."
+
+  if ! ${SUDO} env \
+    PIVPN_XRAY_SETUP_VARS="${tempsetupVarsFile}" \
+    PIVPN_XRAY_CONFIG="${xrayConfigDir}/config.json" \
+    python3 "${xrayHelperPath}" init; then
+    err "::: Failed to generate XRay configuration"
+    exit 1
+  fi
+
+  if ! ${SUDO} "${xrayBinPath}" \
+    -test -config "${xrayConfigDir}/config.json" > /dev/null 2>&1; then
+    err "::: XRay configuration test failed:"
+    ${SUDO} "${xrayBinPath}" \
+      -test -config "${xrayConfigDir}/config.json" >&2 || true
+    exit 1
+  fi
 }
 
 askCustomProto() {
@@ -3337,7 +3655,34 @@ confWireGuard() {
   echo "::: Server config generated."
 }
 
+confXrayNetwork() {
+  # Enable forwarding of internet traffic so hotspot/forwarded traffic can
+  # be routed out through the XRay client.
+  echo 'net.ipv4.ip_forward=1' \
+    | ${SUDO} tee /etc/sysctl.d/99-pivpn.conf > /dev/null
+  ${SUDO} sysctl -p /etc/sysctl.d/99-pivpn.conf > /dev/null
+
+  if [[ "${PLAT}" == 'Alpine' ]]; then
+    ${SUDO} rc-update add sysctl
+  fi
+
+  # XRay listens on localhost by default so no inbound firewall rule is
+  # required. When xrayLISTEN is changed to a LAN/hotspot address, configure
+  # the firewall and NAT rules as documented in README.md.
+  {
+    echo "INPUT_CHAIN_EDITED=0"
+    echo "FORWARD_CHAIN_EDITED=0"
+    echo "INPUT_CHAIN_EDITEDv6=0"
+    echo "FORWARD_CHAIN_EDITEDv6=0"
+  } >> "${tempsetupVarsFile}"
+}
+
 confNetwork() {
+  if [[ "${VPN}" == 'xray' ]]; then
+    confXrayNetwork
+    return
+  fi
+
   # Enable forwarding of internet traffic
   echo 'net.ipv4.ip_forward=1' \
     | ${SUDO} tee /etc/sysctl.d/99-pivpn.conf > /dev/null
@@ -3352,7 +3697,7 @@ confNetwork() {
   ${SUDO} sysctl -p /etc/sysctl.d/99-pivpn.conf > /dev/null
 
   if [[ "${PLAT}" == 'Alpine' ]]; then
-	${SUDO} rc-update add sysctl
+    ${SUDO} rc-update add sysctl
   fi
 
   if [[ "${USING_UFW}" -eq 1 ]]; then
@@ -3637,12 +3982,12 @@ confNetwork() {
       ${SUDO} ip6tables-save \
         | ${SUDO} tee /etc/iptables/rules.v6 > /dev/null
       ;;
-	Alpine)
-	  ${SUDO} rc-service iptables save
-	  ${SUDO} rc-service ip6tables save
-	  ${SUDO} rc-update add iptables
-	  ${SUDO} rc-update add ip6tables
-	  ;;
+    Alpine)
+      ${SUDO} rc-service iptables save
+      ${SUDO} rc-service ip6tables save
+      ${SUDO} rc-update add iptables
+      ${SUDO} rc-update add ip6tables
+      ;;
   esac
 
   {
@@ -3693,6 +4038,9 @@ restartServices() {
       elif [[ "${VPN}" == "wireguard" ]]; then
         ${SUDO} systemctl enable wg-quick@wg0.service &> /dev/null
         ${SUDO} systemctl restart wg-quick@wg0.service
+      elif [[ "${VPN}" == "xray" ]]; then
+        ${SUDO} systemctl enable xray.service &> /dev/null
+        ${SUDO} systemctl restart xray.service
       fi
 
       ;;
@@ -3705,6 +4053,10 @@ restartServices() {
         ${SUDO} rc-update add wg-quick default &> /dev/null
         ${SUDO} rc-service -s wg-quick restart
         ${SUDO} rc-service -N wg-quick start
+      elif [[ "${VPN}" == 'xray' ]]; then
+        ${SUDO} rc-update add xray default &> /dev/null
+        ${SUDO} rc-service -s xray restart
+        ${SUDO} rc-service -N xray start
       fi
 
       ;;
@@ -3857,27 +4209,30 @@ writeConfigFiles() {
 }
 
 installScripts() {
+  local installedVPN
+  local -a installedVPNs=()
+
   # Ensure /opt exists (issue #607)
   ${SUDO} mkdir -p /opt
 
-  if [[ "${VPN}" == 'wireguard' ]]; then
-    othervpn='openvpn'
-  else
-    othervpn='wireguard'
-  fi
+  for installedVPN in wireguard openvpn xray; do
+    if [[ -r "${setupConfigDir}/${installedVPN}/${setupVarsFile}" ]]; then
+      installedVPNs+=("${installedVPN}")
+    fi
+  done
 
   # Symlink scripts from /usr/local/src/pivpn to their various locations
   echo -e "::: Installing scripts to ${pivpnScriptDir}..."
 
-  # if the other protocol file exists it has been installed
-  if [[ -r "${setupConfigDir}/${othervpn}/${setupVarsFile}" ]]; then
-    # Both are installed, no bash completion, unlink if already there
-    ${SUDO} unlink /etc/bash_completion.d/pivpn
+  if [[ "${#installedVPNs[@]}" -gt 1 ]]; then
+    # More than one protocol is installed, no bash completion, remove it if
+    # already there.
+    ${SUDO} rm -f /etc/bash_completion.d/pivpn
 
-    # Unlink the protocol specific pivpn script and symlink the common
-    # script to the location instead
-    ${SUDO} unlink /usr/local/bin/pivpn
+    # Replace the protocol specific pivpn script with the common dispatcher
+    ${SUDO} rm -f /usr/local/bin/pivpn
     ${SUDO} ln -sfT "${pivpnFilesDir}/scripts/pivpn" /usr/local/bin/pivpn
+    ${SUDO} ln -sfT "${pivpnFilesDir}/scripts" "${pivpnScriptDir}"
   else
     # Check if bash_completion scripts dir exists and creates it if not
     ${SUDO} mkdir -p /etc/bash_completion.d
@@ -3890,7 +4245,7 @@ installScripts() {
     ${SUDO} ln -sfT \
       "${pivpnFilesDir}/scripts/${VPN}/pivpn.sh" \
       /usr/local/bin/pivpn
-    ${SUDO} ln -sf "${pivpnFilesDir}/scripts/" "${pivpnScriptDir}"
+    ${SUDO} ln -sfT "${pivpnFilesDir}/scripts" "${pivpnScriptDir}"
     # shellcheck disable=SC1091
     . /etc/bash_completion.d/pivpn
   fi
@@ -3899,6 +4254,16 @@ installScripts() {
 }
 
 displayFinalMessage() {
+  local addHint addMessage
+
+  if [[ "${VPN}" == 'xray' ]]; then
+    addHint="pivpn vless add --subscription <url>"
+    addMessage="import your VLESS subscription or nodes."
+  else
+    addHint="pivpn add"
+    addMessage="create the client profiles."
+  fi
+
   # Ensure that cached writes reach persistent storage
   echo "::: Flushing writes to disk..."
 
@@ -3908,7 +4273,7 @@ displayFinalMessage() {
 
   if [[ "${runUnattended}" == 'true' ]]; then
     echo "::: Installation Complete!"
-    echo "::: Now run 'pivpn add' to create the client profiles."
+    echo "::: Now run '${addHint}' to ${addMessage}"
     echo "::: Run 'pivpn help' to see what else you can do!"
     echo
     echo -n "::: If you run into any issue, please read all our documentation "
@@ -3924,7 +4289,7 @@ displayFinalMessage() {
   whiptail \
     --backtitle "Make it so." \
     --title "Installation Complete!" \
-    --msgbox "Now run 'pivpn add' to create the client profiles.
+    --msgbox "Now run '${addHint}' to ${addMessage}
 Run 'pivpn help' to see what else you can do!
 
 If you run into any issue, please read all our documentation carefully.

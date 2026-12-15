@@ -45,6 +45,9 @@ while true; do
     -w | --wireguard)
       testwireguard
       ;;
+    -x | --xray)
+      ./ciscripts/test_xray.sh
+      ;;
     *)
       err "unknown VPN protocol"
       exit 1
