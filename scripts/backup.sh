@@ -63,43 +63,98 @@ backup_wireguard() {
   echo -e "#migrating-pivpn-wireguard"
 }
 
-### Script
-if [[ -r "${setupConfigDir}/wireguard/${setupVarsFile}" ]] \
-  && [[ -r "${setupConfigDir}/openvpn/${setupVarsFile}" ]]; then
-  # Two protocols have been installed, check if the script has passed
-  # an argument, otherwise ask the user which one he wants to remove
-  if [[ "$#" -ge 1 ]]; then
-    VPN="${1}"
-    echo "::: Backing up VPN: ${VPN}"
-  else
-    chooseVPNCmd=(whiptail
-      --backtitle "Setup PiVPN"
-      --title "Backup"
-      --separate-output
-      --radiolist "Both OpenVPN and WireGuard are installed, choose a VPN to \
-backup (press space to select):"
-      "${r}" "${c}" 2)
-    VPNChooseOptions=(WireGuard "" on
-      OpenVPN "" off)
+backup_xray() {
+  backupzip="${date}-pivpnxraybackup.tgz"
+  local -a backupItems=()
+  local item
 
-    if VPN="$("${chooseVPNCmd[@]}" "${VPNChooseOptions[@]}" 2>&1 \
-      > /dev/tty)"; then
-      echo "::: Backing up VPN: ${VPN}"
-      VPN="${VPN,,}"
-    else
-      err "::: Cancel selected, exiting...."
-      exit 1
+  for item in \
+    "${setupConfigDir}/xray" \
+    /usr/local/etc/xray \
+    /var/log/xray; do
+    if [[ -e "${item}" ]]; then
+      backupItems+=("${item}")
     fi
-  fi
+  done
 
-  setupVars="${setupConfigDir}/${VPN}/${setupVarsFile}"
-else
-  if [[ -r "${setupConfigDir}/wireguard/${setupVarsFile}" ]]; then
-    setupVars="${setupConfigDir}/wireguard/${setupVarsFile}"
-  elif [[ -r "${setupConfigDir}/openvpn/${setupVarsFile}" ]]; then
-    setupVars="${setupConfigDir}/openvpn/${setupVarsFile}"
+  checkbackupdir
+  tar czpf "${install_home}/${backupdir}/${backupzip}" \
+    "${backupItems[@]}" > /dev/null 2>&1
+
+  echo -e "Backup created in ${install_home}/${backupdir}/${backupzip} "
+  echo "::: Restore /etc/pivpn/xray and /usr/local/etc/xray, then run:"
+  echo ":::   python3 /usr/local/lib/pivpn/xray_config.py regenerate"
+  echo ":::   systemctl restart xray"
+}
+
+### Script
+installedVPNs=()
+for candidate in wireguard openvpn xray; do
+  if [[ -r "${setupConfigDir}/${candidate}/${setupVarsFile}" ]]; then
+    installedVPNs+=("${candidate}")
   fi
+done
+
+if [[ "${#installedVPNs[@]}" -eq 0 ]]; then
+  err "::: Missing setup vars file!"
+  exit 1
 fi
+
+if [[ "$#" -ge 1 ]]; then
+  VPN="${1,,}"
+  if [[ " ${installedVPNs[*]} " != *" ${VPN} "* ]]; then
+    err "::: VPN ${1} is not installed"
+    exit 1
+  fi
+  echo "::: Backing up VPN: ${VPN}"
+elif [[ "${#installedVPNs[@]}" -gt 1 ]]; then
+  VPNChooseOptions=()
+  firstInstalledVPN=1
+
+  for candidate in "${installedVPNs[@]}"; do
+    case "${candidate}" in
+      wireguard)
+        vpnLabel="WireGuard"
+        ;;
+      openvpn)
+        vpnLabel="OpenVPN"
+        ;;
+      xray)
+        vpnLabel="XRay"
+        ;;
+    esac
+
+    if [[ "${firstInstalledVPN}" -eq 1 ]]; then
+      vpnState="on"
+      firstInstalledVPN=0
+    else
+      vpnState="off"
+    fi
+
+    VPNChooseOptions+=("${vpnLabel}" "" "${vpnState}")
+  done
+
+  chooseVPNCmd=(whiptail
+    --backtitle "Setup PiVPN"
+    --title "Backup"
+    --separate-output
+    --radiolist "Multiple VPNs are installed, choose a VPN to backup \
+(press space to select):"
+    "${r}" "${c}" "${#installedVPNs[@]}")
+
+  if VPN="$("${chooseVPNCmd[@]}" "${VPNChooseOptions[@]}" 2>&1 \
+    > /dev/tty)"; then
+    echo "::: Backing up VPN: ${VPN}"
+    VPN="${VPN,,}"
+  else
+    err "::: Cancel selected, exiting...."
+    exit 1
+  fi
+else
+  VPN="${installedVPNs[0]}"
+fi
+
+setupVars="${setupConfigDir}/${VPN}/${setupVarsFile}"
 
 if [[ ! -f "${setupVars}" ]]; then
   err "::: Missing setup vars file!"
@@ -124,6 +179,8 @@ fi
 
 if [[ "${VPN}" == "wireguard" ]]; then
   backup_wireguard
+elif [[ "${VPN}" == "xray" ]]; then
+  backup_xray
 else
   backup_openvpn
 fi

@@ -1,0 +1,18 @@
+[Unit]
+Description=XRay VLESS client
+Documentation=https://github.com/XTLS/Xray-core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Environment="XRAY_LOCATION_ASSET=/usr/local/share/xray"
+ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

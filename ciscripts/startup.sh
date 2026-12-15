@@ -37,6 +37,13 @@ wireguard() {
   exit 0
 }
 
+xray() {
+  vpnconfig="ciscripts/ci_xray.conf"
+  common
+  cat "${vpnconfig}"
+  exit 0
+}
+
 if [[ "$#" -lt 1 ]]; then
   err "specifiy a VPN protocol to prepare"
   exit 1
@@ -52,6 +59,9 @@ else
         ;;
       -w | --wireguard)
         wireguard
+        ;;
+      -x | --xray)
+        xray
         ;;
       *)
         err "unknown vpn protocol"

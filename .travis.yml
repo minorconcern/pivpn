@@ -151,6 +151,23 @@ jobs:
       after_fail:
         - sudo journalctl -xe
 
+    - stage: test
+      name: "XRay Jammy (22.04)"
+      dist: jammy
+      virt: vm
+      arch: amd64
+      env:
+        - VPNPROTO=xray
+      before_script:
+        - sudo chmod +x ciscripts/*.sh
+        - ./ciscripts/pre_checks.sh
+        - ./ciscripts/startup.sh -x
+      script:
+        - ./ciscripts/test_install.sh
+        - ./ciscripts/test.sh -x
+      after_fail:
+        - sudo journalctl -xe
+
     - stage: "release"
       name: "release" 
       if: type = push
